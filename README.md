@@ -1,170 +1,128 @@
-# Gitbucket Docker
+# GitBucket container image
 
-This is repo to create a docker image for running Gitbucket.
+This repository builds the GitBucket image used by the Jetforge cluster. It
+downloads GitBucket 4.45.0, runs it on Eclipse Temurin 17, and bundles the JAR
+plugins in `plugins/`. Git is installed in the image for plugins that need it
+to display commit graphs.
 
-Designed to be used in a full stack: `nginx - gitbucket - postgresdb`
+## Build
 
-## Quickstart
+Build from this repository's root so Docker can access the `plugins/` directory:
 
-1. Create a orchestration repo `gitbucket-ci`, containing `docker-compose.yml` in
-   the root dir.
+```bash
+docker build -t jetf_gitbucket:latest .
+```
 
-1. Using git submodules, create a submodule inside the ci repo.
-   `git submodule add {repo} src-gitbucket`
+The cluster Compose configuration uses the image
+`${url_docker_private_registry}/jetf_gitbucket:latest`. Tag and push the image to
+that registry before deploying the stack.
 
-1. Set up the `.env` files.
+## Example Docker Compose setup
 
-1. Run the full stack using `docker compose up`.
+The following is a standalone example, not the cluster's Compose configuration.
+Arrange the files as follows:
 
-## References
+```text
+gitbucket-stack/
+|-- .env
+|-- docker-compose.yml
+`-- src-gitbucket2/       # this repository
+    |-- Dockerfile
+    |-- entrypoint.sh
+    `-- plugins/
+```
 
-### Docker compose
+In `gitbucket-stack/.env`, set a strong password and keep the file out of version
+control:
+
+```dotenv
+GITBUCKET_DB_PASSWORD=replace-with-a-strong-password
+```
+
+Create `gitbucket-stack/docker-compose.yml`:
 
 ```yaml
 services:
-
-  nginx:
-    restart: unless-stopped
-    container_name: ${PROJECT_NAME}_nginx
-    build:
-      context: ./src-nginx
-      args:
-        url_docker: ${url_docker_index}
-    environment:
-      - NGINX_ENVSUBST_TEMPLATE_SUFFIX=.template
-      - NGINX_ENVSUBST_TEMPLATE_DIR=/etc/nginx/templates
-      - NGINX_ENVSUBST_OUTPUT_DIR=/etc/nginx/conf.d
-      - SHARED_DATA_DIR=${SHARED_DATA_DIR}
-      - NGINX_LOG_FOLDER=${SHARED_LOGS_DIR}/nginx/
-      - NGINX_STATIC_FOLDER=${SHARED_DATA_DIR}/www/static/
-      - NGINX_MEDIA_FOLDER=${SHARED_DATA_DIR}/www/media/
-      - NGINX_PORT_HTTP=${NGINX_PORT_HTTP}
-      - NGINX_PORT_HTTPS=${NGINX_PORT_HTTPS}
-      - GITBUCKET_PORT=${GITBUCKET_PORT}
-      - GITBUCKET_PREFIX=${GITBUCKET_PREFIX}
-      - DRAWIO_PREFIX=${DRAWIO_PREFIX:-drawio}
-      - DRAWIO_PORT=${DRAWIO_PORT:-8080}
-    ports:
-      - "${NGINX_PORT_HTTP}:${NGINX_PORT_HTTP}"
-      - "${NGINX_PORT_HTTPS}:${NGINX_PORT_HTTPS}"
-    volumes:
-      - ./src-nginx/templates:/etc/nginx/templates
-      - datashare:/datashare
-      - appcache_nginx:/var/cache/nginx
-    networks:
-      - appnet
-
   pgdb:
-    container_name: ${PROJECT_NAME}_pgdb
+    image: postgres:17
     restart: unless-stopped
-    env_file:
-      - ./src-pgdb/.env.docker
-    build:
-      context: ./src-pgdb
-      args:
-        url_docker: ${url_docker_index}
-    ports:
-      - "$PGDB_PORT:$PGDB_PORT"
-    command:
-      - postgres
-      - "-p"
-      - ${PGDB_PORT}
+    environment:
+      POSTGRES_DB: gitbucket
+      POSTGRES_USER: gitbucket_user
+      POSTGRES_PASSWORD: ${GITBUCKET_DB_PASSWORD:?Set GITBUCKET_DB_PASSWORD in .env}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gitbucket_user -d gitbucket"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     volumes:
-      # - dbdata_pgdb:/var/lib/postgresql/data # postgresql 17
-      - dbdata_pgdb:/var/lib/postgresql/18/docker # postgresql 18
-    networks:
-      - appnet
+      - pgdb-data:/var/lib/postgresql/data
 
   gitbucket:
+    build:
+      context: ./src-gitbucket2
     restart: unless-stopped
     environment:
-      - GITBUCKET_DB_URL=jdbc:postgresql://pgdb:${PGDB_PORT}/gitbucket
-      - GITBUCKET_DB_DRIVER=org.postgresql.Driver
-      - GITBUCKET_PORT=${GITBUCKET_PORT}
-      - GITBUCKET_PREFIX=${GITBUCKET_PREFIX}
-    container_name: ${PROJECT_NAME}_gitbucket
-    build:
-      context: ./src-gitbucket
-      args:
-        url_docker: ${url_docker_index}
-    env_file:
-      - ./src-gitbucket/.env.docker
+      GITBUCKET_DB_URL: jdbc:postgresql://pgdb:5432/gitbucket
+      GITBUCKET_DB_DRIVER: org.postgresql.Driver
+      GITBUCKET_DB_USER: gitbucket_user
+      GITBUCKET_DB_PASSWORD: ${GITBUCKET_DB_PASSWORD:?Set GITBUCKET_DB_PASSWORD in .env}
+    depends_on:
+      pgdb:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
     volumes:
-      - data_gitbucket:/gitbucket
-    networks:
-      - appnet
-
-  drawio:
-    image: ${url_docker_index}/jgraph/drawio:29.3.6
-    container_name: ${PROJECT_NAME}_drawio
-    restart: unless-stopped
-    networks:
-      - appnet
-
-networks:
-  appnet:
-
+      - gitbucket-data:/gitbucket
 
 volumes:
-  datashare:
-  data_gitbucket:
-  dbdata_pgdb:
-  applogs:
-  appcache_nginx:
-
+  pgdb-data:
+  gitbucket-data:
 ```
 
-## Wiki
+From `gitbucket-stack/`, run `docker compose up -d --build`, then open
+`http://localhost:8080`. This example uses the PostgreSQL initialization
+superuser for GitBucket; for production, provision a separate, least-privileged
+database user and configure a reverse proxy and TLS. PostgreSQL initializes its
+credentials only when the database volume is empty; changing `.env` later does
+not change the existing database password.
 
-### External db configurations
+## Run and persist data
 
-[Wiki for external db](https://github.com/gitbucket/gitbucket/wiki/External-database-configuration)
-
-#### PosgreSQL init
+GitBucket listens on port 8080 by default and stores its application data under
+`/gitbucket`. Mount a persistent volume at that path:
 
 ```bash
-sudo su - postgres
-psql
+docker run -d \
+  --name gitbucket \
+  -p 8080:8080 \
+  -v gitbucket-data:/gitbucket \
+  jetf_gitbucket:latest
 ```
 
-```sql
-CREATE DATABASE gitbucket;
-CREATE USER gitbucket_user WITH ENCRYPTED PASSWORD 'YOUR_PASSWORD!';
-GRANT ALL PRIVILEGES ON DATABASE gitbucket TO gitbucket_user;
-GRANT CONNECT ON database gitbucket to gitbucket_user;
-GRANT ALL ON SCHEMA public TO gitbucket_user; -- Required for postgresql >= 15
-```
+The container entrypoint creates `/gitbucket/plugins`, copies the bundled
+plugins there when they are missing or older, then starts GitBucket. Keep the
+volume mounted to retain GitBucket data and installed plugins across
+replacements of the container.
 
-```json
-db {
-  url = "jdbc:postgresql://localhost/gitbucket"
-  user = "gitbucket_user"
-  password = "YOUR_PASSWORD!"
-}
-```
+## Database configuration
 
-#### PosgreSQL Migrations
+For the cluster deployment, GitBucket connects to PostgreSQL. Configure the
+application with these environment variables:
 
-First, migrate using the UI > import/export.
+| Variable | Purpose |
+| --- | --- |
+| `GITBUCKET_DB_URL` | JDBC URL of the PostgreSQL database |
+| `GITBUCKET_DB_DRIVER` | JDBC driver class, normally `org.postgresql.Driver` |
+| `GITBUCKET_DB_USER` | PostgreSQL username |
+| `GITBUCKET_DB_PASSWORD` | PostgreSQL password |
+| `GITBUCKET_PORT` | HTTP port |
+| `GITBUCKET_PREFIX` | URL prefix used by the reverse proxy |
 
-Then,
+The cluster Compose service sets the database URL, driver, port, and prefix; it
+loads the database credentials from `.env.docker`. Use
+[`.env.example`](.env.example) as a template for that ignored runtime file.
+Do not use the example credentials in a deployed environment.
 
-```bash
-sudo su - postgres
-psql gitbucket < gitbucket-export-xxxx.sql
-```
-
-```sql
-SELECT setval('label_label_id_seq', (select max(label_id) + 1 from label));
-SELECT setval('access_token_access_token_id_seq', (select max(access_token_id) + 1 from access_token));
-SELECT setval('commit_comment_comment_id_seq', (select max(comment_id) + 1 from commit_comment));
-SELECT setval('commit_status_commit_status_id_seq', (select max(commit_status_id) + 1 from commit_status));
-SELECT setval('milestone_milestone_id_seq', (select max(milestone_id) + 1 from milestone));
-SELECT setval('issue_comment_comment_id_seq', (select max(comment_id) + 1 from issue_comment));
-SELECT setval('ssh_key_ssh_key_id_seq', (select max(ssh_key_id) + 1 from ssh_key));
-SELECT setval('priority_priority_id_seq', (select max(priority_id) + 1 from priority));
-SELECT setval('release_asset_release_asset_id_seq', (select max(release_asset_id) + 1 from release_asset));
-
--- GitBucket 4.33.0 or before
-SELECT setval('activity_activity_id_seq', (select max(activity_id) + 1 from activity));
-```
+For PostgreSQL setup details, see the [GitBucket external database
+guide](https://github.com/gitbucket/gitbucket/wiki/External-database-configuration).
